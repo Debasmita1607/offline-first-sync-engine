@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Offline-First Sync Engine — Live Demo</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 900px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin-bottom: 1rem; }
+    input, textarea, select, button {
+      font: inherit;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      padding: 0.5rem 0.75rem;
+      background: #1e293b;
+      color: #f8fafc;
+    }
+    textarea { width: 100%; min-height: 70px; box-sizing: border-box; }
+    button { cursor: pointer; background: #2563eb; border-color: #2563eb; font-weight: 600; }
+    button:hover { background: #1d4ed8; }
+    button.secondary { background: #334155; border-color: #475569; }
+    button.danger { background: #dc2626; border-color: #dc2626; }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 1rem;
+      margin-bottom: 1rem;
+    }
+    .badge { padding: 0.2rem 0.5rem; border-radius: 4px; font-size: 0.8rem; font-weight: 600; }
+    .online { background: #14532d; color: #86efac; }
+    .offline { background: #7f1d1d; color: #fca5a5; }
+    pre { background: #0b1120; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <h1>Offline-First Sync Engine</h1>
+  <p>Open this page in two tabs with different Device IDs to test offline writes, outbox queueing, version conflicts, and manual resolution.</p>
+
+  <div class="card row">
+    <label>Device ID:
+      <select id="deviceId">
+        <option value="device-a">device-a</option>
+        <option value="device-b">device-b</option>
+      </select>
+    </label>
+    <button id="toggleOffline" class="secondary">Mode: Online</button>
+    <span id="statusBadge" class="badge online">Online</span>
+    <button id="syncBtn">Sync Now</button>
+    <button id="resetLocalBtn" class="danger">Reset Local Device</button>
+  </div>
+
+  <div class="card">
+    <h3>Save Note (Offline-First)</h3>
+    <div class="row">
+      <input id="noteId" placeholder="Note ID (e.g. note-1)" value="note-1" />
+      <input id="noteTitle" placeholder="Title" value="Store Check" style="flex:1" />
+    </div>
+    <textarea id="noteBody" placeholder="Note body...">Initial stock note</textarea>
+    <div class="row" style="margin-top:0.75rem; margin-bottom:0;">
+      <button id="saveBtn">Save Locally (Queue Outbox)</button>
+      <span id="logMsg" style="font-size:0.9rem; color:#94a3b8;"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Conflicts</h3>
+    <div id="conflictsList">No conflicts.</div>
+  </div>
+
+  <div class="card">
+    <h3>Local Notes</h3>
+    <pre id="notesView">[]</pre>
+    <h3>Pending Outbox</h3>
+    <pre id="outboxView">[]</pre>
+  </div>
+
+  <script>
+    const deviceSelect = document.getElementById('deviceId');
+    const toggleOfflineBtn = document.getElementById('toggleOffline');
+    const statusBadge = document.getElementById('statusBadge');
+    const syncBtn = document.getElementById('syncBtn');
+    const resetLocalBtn = document.getElementById('resetLocalBtn');
+    const saveBtn = document.getElementById('saveBtn');
+    const logMsg = document.getElementById('logMsg');
+
+    let isOffline = false;
+
+    function storageKey() {
+      return `sync_engine_state_${deviceSelect.value}`;
+    }
+
+    function loadState() {
+      const raw = localStorage.getItem(storageKey());
+      if (raw) return JSON.parse(raw);
+      return { notes: {}, outbox: [], conflicts: [] };
+    }
+
+    function saveState(state) {
+      localStorage.setItem(storageKey(), JSON.stringify(state));
+      render();
+    }
+
+    function uuid() {
+      return crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(16).slice(2);
+    }
+
+    function saveNoteOffline(id, title, body) {
+      const state = loadState();
+      const existing = state.notes[id];
+      const baseVersion = existing ? existing.version : 0;
+
+      state.notes[id] = {
+        id,
+        title,
+        body,
+        version: baseVersion,
+        sync_status: 'pending',
+      };
+
+      state.outbox.push({
+        op_id: uuid(),
+        record_id: id,
+        type: 'UPSERT',
+        title,
+        body,
+        base_version: baseVersion,
+        created_at: Date.now(),
+      });
+
+      saveState(state);
+      logMsg.textContent = `Queued op for "${id}" at base_version ${baseVersion}.`;
+    }
+
+    async function syncNow() {
+      if (isOffline) {
+        logMsg.textContent = 'Device is Offline — switch to Online to sync.';
+        return;
+      }
+
+      const state = loadState();
+      try {
+        if (state.outbox.length > 0) {
+          const pushRes = await fetch('/sync/push', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ops: state.outbox }),
+          });
+          if (!pushRes.ok) throw new Error(`Push failed (${pushRes.status})`);
+          const { results } = await pushRes.json();
+
+          for (const item of results) {
+            if (item.status === 'applied' || item.status === 'duplicate_ignored') {
+              state.outbox = state.outbox.filter((o) => o.op_id !== item.op_id);
+            } else if (item.status === 'conflict') {
+              const localOp = state.outbox.find((o) => o.op_id === item.op_id);
+              if (localOp) {
+                state.conflicts = state.conflicts.filter((c) => c.op_id !== item.op_id);
+                state.conflicts.push({
+                  op_id: item.op_id,
+                  record_id: localOp.record_id,
+                  local_title: localOp.title,
+                  local_body: localOp.body,
+                  local_base_version: localOp.base_version,
+                  server_version: item.server_record ? item.server_record.version : 0,
+                  server_title: item.server_record ? item.server_record.title : '(deleted)',
+                  server_body: item.server_record ? item.server_record.body : '',
+                });
+              }
+              state.outbox = state.outbox.filter((o) => o.op_id !== item.op_id);
+            }
+          }
+        }
+
+        const pullRes = await fetch('/sync/pull');
+        if (!pullRes.ok) throw new Error(`Pull failed (${pullRes.status})`);
+        const { notes } = await pullRes.json();
+
+        const pendingIds = new Set(state.outbox.map((o) => o.record_id));
+        const conflictIds = new Set(state.conflicts.map((c) => c.record_id));
+
+        for (const n of notes) {
+          if (!pendingIds.has(n.id) && !conflictIds.has(n.id)) {
+            state.notes[n.id] = {
+              id: n.id,
+              title: n.title,
+              body: n.body,
+              version: n.version,
+              sync_status: 'synced',
+            };
+          }
+        }
+
+        saveState(state);
+        logMsg.textContent = 'Sync completed.';
+      } catch (err) {
+        logMsg.textContent = `Sync error: ${err.message}`;
+      }
+    }
+
+    window.resolveConflict = function (opId, choice) {
+      const state = loadState();
+      const idx = state.conflicts.findIndex((c) => c.op_id === opId);
+      if (idx === -1) return;
+      const conflict = state.conflicts[idx];
+
+      if (choice === 'keep_server') {
+        state.notes[conflict.record_id] = {
+          id: conflict.record_id,
+          title: conflict.server_title,
+          body: conflict.server_body,
+          version: conflict.server_version,
+          sync_status: 'synced',
+        };
+      } else if (choice === 'keep_local') {
+        state.notes[conflict.record_id] = {
+          id: conflict.record_id,
+          title: conflict.local_title,
+          body: conflict.local_body,
+          version: conflict.server_version,
+          sync_status: 'pending',
+        };
+        state.outbox.push({
+          op_id: uuid(),
+          record_id: conflict.record_id,
+          type: 'UPSERT',
+          title: conflict.local_title,
+          body: conflict.local_body,
+          base_version: conflict.server_version,
+          created_at: Date.now(),
+        });
+      }
+
+      state.conflicts.splice(idx, 1);
+      saveState(state);
+      logMsg.textContent = `Resolved conflict with ${choice}. Click "Sync Now" to push/pull.`;
+    };
+
+    function render() {
+      const state = loadState();
+      document.getElementById('notesView').textContent = JSON.stringify(Object.values(state.notes), null, 2);
+      document.getElementById('outboxView').textContent = JSON.stringify(state.outbox, null, 2);
+
+      const conflictsEl = document.getElementById('conflictsList');
+      if (state.conflicts.length === 0) {
+        conflictsEl.textContent = 'No conflicts.';
+      } else {
+        conflictsEl.innerHTML = state.conflicts.map((c) => `
+          <div style="border:1px solid #475569; padding:0.75rem; border-radius:6px; margin-bottom:0.5rem;">
+            <div><strong>Record:</strong> ${c.record_id} | <strong>Server v${c.server_version}</strong> vs <strong>Local base v${c.local_base_version}</strong></div>
+            <div><strong>Local:</strong> ${c.local_title} — ${c.local_body}</div>
+            <div><strong>Server:</strong> ${c.server_title} — ${c.server_body}</div>
+            <div class="row" style="margin-top:0.5rem; margin-bottom:0;">
+              <button onclick="resolveConflict('${c.op_id}', 'keep_local')">Keep Local</button>
+              <button class="secondary" onclick="resolveConflict('${c.op_id}', 'keep_server')">Keep Server</button>
+            </div>
+          </div>
+        `).join('');
+      }
+    }
+
+    toggleOfflineBtn.addEventListener('click', () => {
+      isOffline = !isOffline;
+      toggleOfflineBtn.textContent = `Mode: ${isOffline ? 'Offline' : 'Online'}`;
+      statusBadge.textContent = isOffline ? 'Offline' : 'Online';
+      statusBadge.className = `badge ${isOffline ? 'offline' : 'online'}`;
+    });
+
+    saveBtn.addEventListener('click', () => {
+      saveNoteOffline(
+        document.getElementById('noteId').value.trim(),
+        document.getElementById('noteTitle').value.trim(),
+        document.getElementById('noteBody').value.trim()
+      );
+    });
+
+    syncBtn.addEventListener('click', syncNow);
+    resetLocalBtn.addEventListener('click', () => {
+      localStorage.removeItem(storageKey());
+      render();
+      logMsg.textContent = 'Reset local device storage.';
+    });
+    deviceSelect.addEventListener('change', render);
+
+    render();
+    syncNow();
+  </script>
+</body>
+</html>

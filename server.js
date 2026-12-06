@@ -1,8 +1,12 @@
+const path = require('node:path');
 const express = require('express');
 const Database = require('better-sqlite3');
 
 const app = express();
+const PORT = process.env.PORT || 4000;
+
 app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
 
 const db = new Database('server.db');
 
